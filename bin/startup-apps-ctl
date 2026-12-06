@@ -1,0 +1,869 @@
+#!/usr/bin/env python3
+"""Backend CLI for the Omarchy Startup Apps bar widget plugin."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+from typing import Any
+
+MARKER_START = "-- >>> startup-apps >>>"
+MARKER_END = "-- <<< startup-apps <<<"
+MANAGED_HEADER = "-- Managed by Startup Apps plugin (do not edit between markers)."
+
+UNSAFE_RULE_CHARS_RE = re.compile(r"[\[\];\r\n\0]")
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+MAX_APPS = 200
+MAX_FIELD_LENGTHS = {
+    "id": 64,
+    "desktopId": 200,
+    "name": 160,
+    "icon": 256,
+    "command": 1024,
+    "workspace": 64,
+    "monitor": 64,
+}
+
+
+class CtlError(Exception):
+    """Structured error returned as JSON to the caller."""
+
+
+def home_dir() -> Path:
+    return Path(os.path.expanduser("~"))
+
+
+def store_dir() -> Path:
+    return home_dir() / ".local" / "share" / "omarchy-startup-apps"
+
+
+def store_file() -> Path:
+    return store_dir() / "apps.json"
+
+
+def autostart_file() -> Path:
+    return home_dir() / ".config" / "hypr" / "autostart.lua"
+
+
+def verify_safe_path(path: Path, expect_dir: bool) -> None:
+    if path.is_symlink():
+        raise CtlError(f"Refusing symlink path: {path}")
+    if not path.exists():
+        return
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise CtlError(f"Refusing symlink path: {path}")
+    if expect_dir and not stat.S_ISDIR(st.st_mode):
+        raise CtlError(f"Expected directory at {path}")
+    if not expect_dir and not stat.S_ISREG(st.st_mode):
+        raise CtlError(f"Expected regular file at {path}")
+    if st.st_uid != os.getuid():
+        raise CtlError(f"Unexpected owner UID on {path}")
+
+
+def atomic_write_text(path: Path, content: str, mode: int) -> None:
+    parent = path.parent
+    if parent.is_symlink():
+        raise CtlError(f"Refusing symlink parent directory: {parent}")
+    verify_safe_path(path, expect_dir=False)
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.tmp.",
+        dir=str(parent),
+    )
+    try:
+        os.chmod(tmp_name, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def ensure_store() -> Path:
+    s_dir = store_dir()
+    s_file = store_file()
+
+    # Check intermediate user dirs are not symlinks when existing, create safely.
+    local_dir = home_dir() / ".local"
+    share_dir = local_dir / "share"
+    for d in (local_dir, share_dir):
+        if not d.exists():
+            d.mkdir(parents=True, exist_ok=True)
+        verify_safe_path(d, expect_dir=True)
+
+    if not s_dir.exists():
+        s_dir.mkdir(mode=0o700, exist_ok=True)
+    verify_safe_path(s_dir, expect_dir=True)
+    if (os.lstat(s_dir).st_mode & 0o777) != 0o700:
+        os.chmod(s_dir, 0o700)
+
+    if not s_file.exists():
+        initial = json.dumps({"version": 1, "apps": []}, indent=2) + "\n"
+        atomic_write_text(s_file, initial, 0o600)
+    else:
+        verify_safe_path(s_file, expect_dir=False)
+        if (os.lstat(s_file).st_mode & 0o777) != 0o600:
+            os.chmod(s_file, 0o600)
+
+    return s_file
+
+
+def _validate_text_field(label: str, raw_val: Any) -> str:
+    val = str(raw_val or "")
+    if CONTROL_CHARS_RE.search(val):
+        raise CtlError(f"Field '{label}' cannot contain control characters.")
+    trimmed = val.strip()
+    max_len = MAX_FIELD_LENGTHS[label]
+    if len(trimmed) > max_len:
+        raise CtlError(f"Field '{label}' exceeds maximum length of {max_len} characters.")
+    return trimmed
+
+
+def normalize_entry(raw: Any, existing_ids: set[str], require_name: bool = True) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise CtlError("Each app entry must be a JSON object.")
+
+    desktop_id = _validate_text_field("desktopId", raw.get("desktopId"))
+    name = _validate_text_field("name", raw.get("name"))
+    icon = _validate_text_field("icon", raw.get("icon"))
+    command = _validate_text_field("command", raw.get("command"))
+    workspace = _validate_text_field("workspace", raw.get("workspace"))
+    monitor = _validate_text_field("monitor", raw.get("monitor"))
+
+    if workspace and (UNSAFE_RULE_CHARS_RE.search(workspace) or any(c.isspace() for c in workspace)):
+        raise CtlError(f"Invalid workspace value: {workspace!r}")
+    if monitor and UNSAFE_RULE_CHARS_RE.search(monitor):
+        raise CtlError(f"Invalid monitor value: {monitor!r}")
+
+    kind_raw = raw.get("kind") or raw.get("type")
+    if kind_raw is None or kind_raw == "":
+        kind = "desktop" if desktop_id else "custom"
+    else:
+        kind = str(kind_raw).strip()
+    if kind not in ("desktop", "custom"):
+        raise CtlError(f"Invalid app kind: {kind!r}")
+
+    if require_name and not name:
+        raise CtlError("App name is required.")
+
+    if kind == "custom" and not command:
+        raise CtlError(f"Command is required for custom app '{name or 'unnamed'}'.")
+    if kind == "desktop" and not command and not desktop_id:
+        raise CtlError(f"Desktop app '{name or 'unnamed'}' requires desktopId or command.")
+
+    run_in_terminal = bool(raw.get("runInTerminal", False))
+    enabled = bool(raw.get("enabled", True))
+    silent = bool(raw.get("silent", False)) and bool(workspace)
+    floating = bool(raw.get("floating", False))
+
+    entry_id = _validate_text_field("id", raw.get("id"))
+    if not entry_id or entry_id in existing_ids:
+        entry_id = uuid.uuid4().hex[:12]
+        while entry_id in existing_ids:
+            entry_id = uuid.uuid4().hex[:12]
+    existing_ids.add(entry_id)
+
+    return {
+        "id": entry_id,
+        "kind": kind,
+        "desktopId": desktop_id,
+        "name": name,
+        "icon": icon,
+        "command": command,
+        "runInTerminal": run_in_terminal,
+        "workspace": workspace,
+        "monitor": monitor,
+        "silent": silent,
+        "floating": floating,
+        "enabled": enabled,
+    }
+
+
+def read_apps() -> list[dict[str, Any]]:
+    s_file = ensure_store()
+    try:
+        raw_text = s_file.read_text(encoding="utf-8")
+        data = json.loads(raw_text) if raw_text.strip() else {"version": 1, "apps": []}
+    except json.JSONDecodeError as exc:
+        raise CtlError(f"Corrupted apps store JSON: {exc}") from exc
+
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict) and isinstance(data.get("apps"), list):
+        items = data["apps"]
+    else:
+        raise CtlError("Invalid apps.json format.")
+
+    existing_ids: set[str] = set()
+    return [normalize_entry(item, existing_ids) for item in items]
+
+
+def write_apps(apps: list[dict[str, Any]]) -> None:
+    s_file = ensure_store()
+    payload = json.dumps({"version": 1, "apps": apps}, indent=2) + "\n"
+    atomic_write_text(s_file, payload, 0o600)
+
+
+def lua_quote(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\t", "\\t")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+    )
+    return f'"{escaped}"'
+
+
+def resolve_base_command(app: dict[str, Any]) -> str:
+    cmd = str(app.get("command") or "").strip()
+    desktop_id = str(app.get("desktopId") or "").strip()
+    if cmd:
+        return cmd
+    if desktop_id:
+        return f"gtk-launch {shlex.quote(desktop_id + '.desktop')}"
+    raise CtlError("App has neither command nor desktopId.")
+
+
+def build_exec_spec(app: dict[str, Any]) -> tuple[str, str, list[str]]:
+    """Return (base_cmd, final_cmd, lua_opts_parts) for an app entry."""
+    workspace = str(app.get("workspace") or "").strip()
+    monitor = str(app.get("monitor") or "").strip()
+    silent = bool(app.get("silent", False)) and bool(workspace)
+    floating = bool(app.get("floating", False))
+    run_in_terminal = bool(app.get("runInTerminal", False))
+
+    has_rules = bool(workspace or monitor or floating)
+    base_cmd = resolve_base_command(app)
+
+    if run_in_terminal:
+        if has_rules:
+            final_cmd = f"xdg-terminal-exec -e {base_cmd}"
+        else:
+            # omarchy-launch-tui invokes setsid uwsm-app -- internally.
+            final_cmd = f"omarchy-launch-tui {base_cmd}"
+    elif has_rules:
+        final_cmd = base_cmd
+    else:
+        final_cmd = base_cmd if base_cmd.startswith("uwsm-app -- ") else f"uwsm-app -- {base_cmd}"
+
+    opts: list[str] = []
+    if workspace:
+        ws_val = f"{workspace} silent" if silent else workspace
+        opts.append(f"workspace = {lua_quote(ws_val)}")
+    if monitor:
+        opts.append(f"monitor = {lua_quote(monitor)}")
+    if floating:
+        opts.append("float = true")
+
+    return base_cmd, final_cmd, opts
+
+
+def render_app_lua_line(app: dict[str, Any]) -> str:
+    base_cmd, final_cmd, opts = build_exec_spec(app)
+    if opts:
+        return f"hl.exec_cmd({lua_quote(final_cmd)}, {{ {', '.join(opts)} }})"
+    if bool(app.get("runInTerminal", False)) or base_cmd.startswith("uwsm-app -- "):
+        return f"hl.exec_cmd({lua_quote(final_cmd)})"
+    return f"hl.exec_cmd(o.launch({lua_quote(base_cmd)}))"
+
+
+def render_managed_block(apps: list[dict[str, Any]]) -> str:
+    enabled = [app for app in apps if app.get("enabled", True)]
+    if not enabled:
+        return ""
+    lines = [
+        MARKER_START,
+        MANAGED_HEADER,
+        'hl.on("hyprland.start", function()',
+    ]
+    for app in enabled:
+        lines.append("  " + render_app_lua_line(app))
+    lines.append("end)")
+    lines.append(MARKER_END)
+    return "\n".join(lines)
+
+
+def _skip_ws(text: str, pos: int) -> int:
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _read_lua_string(text: str, pos: int) -> tuple[str, int] | None:
+    pos = _skip_ws(text, pos)
+    if pos >= len(text):
+        return None
+    quote = text[pos]
+    if quote in ('"', "'"):
+        pos += 1
+        out: list[str] = []
+        while pos < len(text):
+            ch = text[pos]
+            if ch == "\\":
+                pos += 1
+                if pos >= len(text):
+                    return None
+                esc = text[pos]
+                esc_map = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
+                out.append(esc_map.get(esc, esc))
+                pos += 1
+            elif ch == quote:
+                return "".join(out), pos + 1
+            else:
+                out.append(ch)
+                pos += 1
+        return None
+    if text.startswith("[[", pos):
+        end = text.find("]]", pos + 2)
+        if end < 0:
+            return None
+        return text[pos + 2 : end], end + 2
+    return None
+
+
+def _read_lua_cmd_expr(text: str, pos: int) -> tuple[str, int] | None:
+    pos = _skip_ws(text, pos)
+    if text.startswith("o.launch", pos):
+        after = _skip_ws(text, pos + len("o.launch"))
+        if after < len(text) and text[after] == "(":
+            inner = _read_lua_string(text, after + 1)
+            if inner is None:
+                return None
+            cmd, next_pos = inner
+            next_pos = _skip_ws(text, next_pos)
+            if next_pos < len(text) and text[next_pos] == ")":
+                return cmd, next_pos + 1
+            return None
+    return _read_lua_string(text, pos)
+
+
+def _read_lua_table(text: str, pos: int) -> tuple[dict[str, Any], int] | None:
+    pos = _skip_ws(text, pos)
+    if pos >= len(text) or text[pos] != "{":
+        return None
+    pos += 1
+    result: dict[str, Any] = {}
+    while True:
+        pos = _skip_ws(text, pos)
+        if pos >= len(text):
+            return None
+        if text[pos] == "}":
+            return result, pos + 1
+        key_match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*=", text[pos:])
+        if not key_match:
+            return None
+        key = key_match.group(1)
+        pos = _skip_ws(text, pos + key_match.end())
+        str_val = _read_lua_string(text, pos)
+        if str_val is not None:
+            val: Any = str_val[0]
+            pos = str_val[1]
+        elif text.startswith("true", pos) and (pos + 4 >= len(text) or not text[pos + 4].isalnum()):
+            val = True
+            pos += 4
+        elif text.startswith("false", pos) and (pos + 5 >= len(text) or not text[pos + 5].isalnum()):
+            val = False
+            pos += 5
+        else:
+            num_match = re.match(r"-?\d+(?:\.\d+)?", text[pos:])
+            if not num_match:
+                return None
+            num_str = num_match.group(0)
+            val = float(num_str) if "." in num_str else int(num_str)
+            pos += num_match.end()
+        result[key] = val
+        pos = _skip_ws(text, pos)
+        if pos < len(text) and text[pos] == ",":
+            pos += 1
+
+
+def derive_app_name(command: str) -> str:
+    cmd = command.strip()
+    for prefix in ("uwsm-app -- ", "omarchy-launch-tui ", "xdg-terminal-exec -e "):
+        if cmd.startswith(prefix):
+            cmd = cmd[len(prefix) :].strip()
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    if not tokens:
+        return command.strip() or "Startup App"
+    if tokens[0] == "gtk-launch" and len(tokens) > 1:
+        target = os.path.basename(tokens[1])
+        return target[:-8] if target.endswith(".desktop") else target
+    return os.path.basename(tokens[0]) or command.strip()
+
+
+def parse_manual_lua_line(line: str, line_number: int) -> dict[str, Any] | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("--"):
+        return None
+
+    matched_source: str | None = None
+    rest_pos = 0
+    for source in ("o.launch_on_start", "o.exec_on_start", "hl.exec_cmd"):
+        if stripped.startswith(source):
+            after = _skip_ws(stripped, len(source))
+            if after < len(stripped) and stripped[after] == "(":
+                matched_source = source
+                rest_pos = after + 1
+                break
+    if matched_source is None:
+        return None
+
+    parsed_cmd = _read_lua_cmd_expr(stripped, rest_pos)
+    if parsed_cmd is None:
+        return None
+    cmd, pos = parsed_cmd
+    pos = _skip_ws(stripped, pos)
+
+    opts: dict[str, Any] = {}
+    if pos < len(stripped) and stripped[pos] == ",":
+        if matched_source != "hl.exec_cmd":
+            return None
+        parsed_opts = _read_lua_table(stripped, pos + 1)
+        if parsed_opts is None:
+            return None
+        opts, pos = parsed_opts
+        pos = _skip_ws(stripped, pos)
+
+    if pos >= len(stripped) or stripped[pos] != ")":
+        return None
+    trailing = stripped[pos + 1 :].strip()
+    if trailing and not trailing.startswith("--"):
+        return None
+
+    ws_raw = str(opts.get("workspace") or "").strip()
+    silent = False
+    workspace = ws_raw
+    silent_match = re.match(r"^(.*?)\s+silent$", ws_raw, flags=re.IGNORECASE)
+    if silent_match:
+        workspace = silent_match.group(1).strip()
+        silent = True
+
+    monitor = str(opts.get("monitor") or "").strip()
+    floating = bool(opts.get("float") or opts.get("floating") or False)
+
+    return {
+        "lineNumber": line_number,
+        "rawLine": line,
+        "name": derive_app_name(cmd),
+        "command": cmd,
+        "workspace": workspace,
+        "monitor": monitor,
+        "silent": silent,
+        "floating": floating,
+        "source": matched_source,
+    }
+
+
+def parse_autostart_manual_apps(lua_text: str) -> list[dict[str, Any]]:
+    manual: list[dict[str, Any]] = []
+    in_managed = False
+    in_block_comment = False
+
+    for idx, raw_line in enumerate(lua_text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if stripped == MARKER_START:
+            in_managed = True
+            continue
+        if stripped == MARKER_END:
+            in_managed = False
+            continue
+        if in_managed:
+            continue
+
+        if in_block_comment:
+            if "]]" in stripped:
+                in_block_comment = False
+            continue
+        if stripped.startswith("--[["):
+            if "]]" not in stripped[4:]:
+                in_block_comment = True
+            continue
+
+        parsed = parse_manual_lua_line(raw_line, idx)
+        if parsed is not None:
+            manual.append(parsed)
+
+    return manual
+
+
+def replace_managed_block(lua_text: str, block: str) -> str:
+    lines = lua_text.splitlines()
+    start_idx: int | None = None
+    end_idx: int | None = None
+
+    for idx, line in enumerate(lines):
+        s = line.strip()
+        if s == MARKER_START and start_idx is None:
+            start_idx = idx
+        elif s == MARKER_END and start_idx is not None:
+            end_idx = idx
+            break
+
+    if start_idx is not None and end_idx is not None:
+        before = lines[:start_idx]
+        after = lines[end_idx + 1 :]
+        if block:
+            new_lines = before + block.splitlines() + after
+        else:
+            while before and before[-1].strip() == "" and after and after[0].strip() == "":
+                before.pop()
+            while before and before[-1].strip() == "" and not after:
+                before.pop()
+            new_lines = before + after
+    else:
+        if not block:
+            return lua_text
+        trimmed = list(lines)
+        while trimmed and trimmed[-1].strip() == "":
+            trimmed.pop()
+        if trimmed:
+            new_lines = trimmed + [""] + block.splitlines()
+        else:
+            new_lines = block.splitlines()
+
+    if not new_lines:
+        return ""
+    return "\n".join(new_lines) + "\n"
+
+
+def read_autostart() -> tuple[bool, str, int]:
+    path = autostart_file()
+    verify_safe_path(path, expect_dir=False)
+    if not path.exists():
+        return False, "", 0o644
+    st = os.lstat(path)
+    return True, path.read_text(encoding="utf-8"), (st.st_mode & 0o777) or 0o644
+
+
+def write_autostart(content: str, mode: int = 0o644) -> None:
+    path = autostart_file()
+    parent = path.parent
+    if not parent.exists():
+        parent.mkdir(parents=True, exist_ok=True)
+    verify_safe_path(parent, expect_dir=True)
+    atomic_write_text(path, content, mode)
+
+
+def run_hyprctl_json(args: list[str]) -> list[Any]:
+    try:
+        proc = subprocess.run(
+            ["hyprctl", *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return []
+    try:
+        parsed = json.loads(proc.stdout)
+        return parsed if isinstance(parsed, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+def validate_hyprland_reload() -> str | None:
+    try:
+        reload_proc = subprocess.run(
+            ["hyprctl", "reload"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except FileNotFoundError:
+        return "hyprctl binary not found in PATH."
+    except subprocess.TimeoutExpired:
+        return "hyprctl reload timed out."
+    except subprocess.SubprocessError as exc:
+        return f"hyprctl reload failed: {exc}"
+
+    if reload_proc.returncode != 0:
+        msg = reload_proc.stderr.strip() or reload_proc.stdout.strip() or f"exit {reload_proc.returncode}"
+        return f"hyprctl reload failed: {msg}"
+
+    try:
+        err_proc = subprocess.run(
+            ["hyprctl", "configerrors"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except FileNotFoundError:
+        return "hyprctl binary not found in PATH."
+    except subprocess.TimeoutExpired:
+        return "hyprctl configerrors timed out."
+    except subprocess.SubprocessError as exc:
+        return f"hyprctl configerrors failed: {exc}"
+
+    if err_proc.returncode != 0:
+        msg = err_proc.stderr.strip() or err_proc.stdout.strip() or f"exit {err_proc.returncode}"
+        return f"hyprctl configerrors failed: {msg}"
+
+    errors_out = err_proc.stdout.strip()
+    if errors_out:
+        return f"Hyprland config errors: {errors_out}"
+
+    return None
+
+
+def build_status() -> dict[str, Any]:
+    apps = read_apps()
+    _, lua_text, _ = read_autostart()
+    manual_apps = parse_autostart_manual_apps(lua_text) if lua_text else []
+    monitors = run_hyprctl_json(["monitors", "-j"])
+    workspaces = run_hyprctl_json(["workspaces", "-j"])
+    return {
+        "ok": True,
+        "apps": apps,
+        "manualApps": manual_apps,
+        "monitors": monitors,
+        "workspaces": workspaces,
+    }
+
+
+def read_stdin_json() -> dict[str, Any]:
+    raw = sys.stdin.read()
+    if not raw.strip():
+        raise CtlError("Expected JSON payload on stdin.")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise CtlError(f"Invalid JSON on stdin: {exc}") from exc
+    if not isinstance(data, dict):
+        raise CtlError("Stdin JSON payload must be an object.")
+    return data
+
+
+def apply_and_validate(
+    new_apps: list[dict[str, Any]] | None,
+    new_lua_text: str,
+    orig_lua_exists: bool,
+    orig_lua_text: str,
+    orig_lua_mode: int,
+) -> None:
+    s_file = ensure_store()
+    orig_apps_text = s_file.read_text(encoding="utf-8")
+
+    try:
+        if new_apps is not None:
+            write_apps(new_apps)
+        write_autostart(new_lua_text, orig_lua_mode)
+
+        err = validate_hyprland_reload()
+        if err is not None:
+            raise CtlError(err)
+    except Exception:
+        # Roll back autostart.lua and apps.json to exact previous state.
+        try:
+            if orig_lua_exists:
+                write_autostart(orig_lua_text, orig_lua_mode)
+            else:
+                a_path = autostart_file()
+                if a_path.exists() and not a_path.is_symlink():
+                    a_path.unlink()
+        except Exception:
+            pass
+        try:
+            if new_apps is not None:
+                atomic_write_text(s_file, orig_apps_text, 0o600)
+        except Exception:
+            pass
+        raise
+
+
+def cmd_status() -> dict[str, Any]:
+    return build_status()
+
+
+def cmd_save(payload: dict[str, Any]) -> dict[str, Any]:
+    raw_apps = payload.get("apps")
+    if not isinstance(raw_apps, list):
+        raise CtlError("'apps' must be a list.")
+    if len(raw_apps) > MAX_APPS:
+        raise CtlError(f"Too many startup apps (maximum {MAX_APPS}).")
+
+    existing_ids: set[str] = set()
+    validated_apps = [normalize_entry(item, existing_ids) for item in raw_apps]
+
+    orig_lua_exists, orig_lua_text, orig_lua_mode = read_autostart()
+    block = render_managed_block(validated_apps)
+    new_lua_text = replace_managed_block(orig_lua_text, block)
+
+    apply_and_validate(
+        new_apps=validated_apps,
+        new_lua_text=new_lua_text,
+        orig_lua_exists=orig_lua_exists,
+        orig_lua_text=orig_lua_text,
+        orig_lua_mode=orig_lua_mode,
+    )
+    return build_status()
+
+
+def _remove_verified_manual_line(lua_text: str, line_number: Any, raw_line: Any) -> tuple[str, dict[str, Any]]:
+    if not isinstance(line_number, int) or isinstance(line_number, bool) or line_number < 1:
+        raise CtlError("'lineNumber' must be a positive integer.")
+    if not isinstance(raw_line, str):
+        raise CtlError("'rawLine' must be a string.")
+
+    lines = lua_text.splitlines()
+    if line_number > len(lines):
+        raise CtlError("Line number out of range; please refresh.")
+
+    target_line = lines[line_number - 1]
+    if target_line != raw_line:
+        raise CtlError("autostart.lua line changed on disk; please refresh.")
+
+    # Verify the line is outside the managed block and is a valid manual entry.
+    manual_matches = [m for m in parse_autostart_manual_apps(lua_text) if m["lineNumber"] == line_number]
+    if not manual_matches:
+        raise CtlError("Target line is not an active manual autostart entry.")
+
+    remaining = lines[: line_number - 1] + lines[line_number:]
+    updated_text = ("\n".join(remaining) + "\n") if remaining else ""
+    return updated_text, manual_matches[0]
+
+
+def cmd_adopt(payload: dict[str, Any]) -> dict[str, Any]:
+    orig_lua_exists, orig_lua_text, orig_lua_mode = read_autostart()
+    if not orig_lua_exists:
+        raise CtlError("autostart.lua does not exist.")
+
+    apps = read_apps()
+    if len(apps) >= MAX_APPS:
+        raise CtlError(f"Too many startup apps (maximum {MAX_APPS}).")
+    lua_without_manual, parsed = _remove_verified_manual_line(
+        orig_lua_text, payload.get("lineNumber"), payload.get("rawLine")
+    )
+
+    existing_ids = {str(a["id"]) for a in apps}
+    adopted_entry = normalize_entry(
+        {
+            "kind": "custom",
+            "desktopId": "",
+            "name": parsed["name"],
+            "icon": "",
+            "command": parsed["command"],
+            "runInTerminal": False,
+            "workspace": parsed["workspace"],
+            "monitor": parsed["monitor"],
+            "silent": parsed["silent"],
+            "floating": parsed["floating"],
+            "enabled": True,
+        },
+        existing_ids,
+    )
+    new_apps = apps + [adopted_entry]
+    block = render_managed_block(new_apps)
+    new_lua_text = replace_managed_block(lua_without_manual, block)
+
+    apply_and_validate(
+        new_apps=new_apps,
+        new_lua_text=new_lua_text,
+        orig_lua_exists=orig_lua_exists,
+        orig_lua_text=orig_lua_text,
+        orig_lua_mode=orig_lua_mode,
+    )
+    return build_status()
+
+
+def cmd_remove_manual(payload: dict[str, Any]) -> dict[str, Any]:
+    orig_lua_exists, orig_lua_text, orig_lua_mode = read_autostart()
+    if not orig_lua_exists:
+        raise CtlError("autostart.lua does not exist.")
+
+    new_lua_text, _ = _remove_verified_manual_line(
+        orig_lua_text, payload.get("lineNumber"), payload.get("rawLine")
+    )
+
+    apply_and_validate(
+        new_apps=None,
+        new_lua_text=new_lua_text,
+        orig_lua_exists=orig_lua_exists,
+        orig_lua_text=orig_lua_text,
+        orig_lua_mode=orig_lua_mode,
+    )
+    return build_status()
+
+
+def cmd_launch(payload: dict[str, Any]) -> dict[str, Any]:
+    entry = normalize_entry(payload, set(), require_name=False)
+    _, final_cmd, opts = build_exec_spec(entry)
+    if opts:
+        lua_expr = f'hl.exec_cmd({lua_quote(final_cmd)}, {{ {", ".join(opts)} }}); return "ok"'
+    else:
+        lua_expr = f'hl.exec_cmd({lua_quote(final_cmd)}); return "ok"'
+
+    try:
+        proc = subprocess.run(
+            ["hyprctl", "eval", lua_expr],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except FileNotFoundError as exc:
+        raise CtlError("hyprctl binary not found in PATH.") from exc
+    except subprocess.SubprocessError as exc:
+        raise CtlError(f"Failed to launch via hyprctl: {exc}") from exc
+
+    stdout = proc.stdout.strip()
+    stderr = proc.stderr.strip()
+    if proc.returncode != 0 or stdout != "ok":
+        msg = stderr or stdout or f"exit {proc.returncode}"
+        raise CtlError(f"hyprctl eval failed: {msg}")
+
+    return {"ok": True, "launched": lua_expr}
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print(json.dumps({"ok": False, "error": "Usage: startup-apps-ctl <status|save|adopt|remove-manual|launch>"}))
+        return 1
+
+    subcmd = argv[1]
+    try:
+        if subcmd == "status":
+            result = cmd_status()
+        elif subcmd == "save":
+            result = cmd_save(read_stdin_json())
+        elif subcmd == "adopt":
+            result = cmd_adopt(read_stdin_json())
+        elif subcmd == "remove-manual":
+            result = cmd_remove_manual(read_stdin_json())
+        elif subcmd == "launch":
+            result = cmd_launch(read_stdin_json())
+        else:
+            raise CtlError(f"Unknown subcommand: {subcmd}")
+    except CtlError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"Unexpected error: {exc}"}))
+        return 1
+
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

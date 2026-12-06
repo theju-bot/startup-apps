@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.theju-bot.startup-apps",
+  "name": "Startup Apps",
+  "version": "1.0.0",
+  "author": "Thesigan Yogarasa",
+  "license": "MIT",
+  "description": "Manage Hyprland startup applications from the Omarchy bar: pick installed apps or custom commands, choose target workspace, monitor, silent, or floating placement, and view or manage existing autostart.lua entries.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Startup Apps",
+    "description": "Add, organize, test, and configure startup apps and where they open.",
+    "category": "System",
+    "aliases": [
+      "startup",
+      "autostart",
+      "launch",
+      "boot"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showCount": false
+    },
+    "schema": [
+      {
+        "key": "showCount",
+        "type": "boolean",
+        "label": "Show active count in bar",
+        "defaultValue": false,
+        "description": "Display the number of enabled startup apps next to the bar icon."
+      }
+    ]
+  }
+}
