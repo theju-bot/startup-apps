@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import hashlib
 import json
 import os
 import re
@@ -12,8 +15,9 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 MARKER_START = "-- >>> startup-apps >>>"
 MARKER_END = "-- <<< startup-apps <<<"
@@ -50,8 +54,24 @@ def store_file() -> Path:
     return store_dir() / "apps.json"
 
 
+def lock_file() -> Path:
+    return store_dir() / ".tx.lock"
+
+
 def autostart_file() -> Path:
     return home_dir() / ".config" / "hypr" / "autostart.lua"
+
+
+@dataclass(frozen=True)
+class FileSnapshot:
+    exists: bool
+    text: str
+    digest: str
+    mode: int
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def verify_safe_path(path: Path, expect_dir: bool) -> None:
@@ -95,9 +115,8 @@ def atomic_write_text(path: Path, content: str, mode: int) -> None:
         raise
 
 
-def ensure_store() -> Path:
+def ensure_store_dir() -> Path:
     s_dir = store_dir()
-    s_file = store_file()
 
     # Check intermediate user dirs are not symlinks when existing, create safely.
     local_dir = home_dir() / ".local"
@@ -112,6 +131,12 @@ def ensure_store() -> Path:
     verify_safe_path(s_dir, expect_dir=True)
     if (os.lstat(s_dir).st_mode & 0o777) != 0o700:
         os.chmod(s_dir, 0o700)
+    return s_dir
+
+
+def ensure_store() -> Path:
+    ensure_store_dir()
+    s_file = store_file()
 
     if not s_file.exists():
         initial = json.dumps({"version": 1, "apps": []}, indent=2) + "\n"
@@ -122,6 +147,30 @@ def ensure_store() -> Path:
             os.chmod(s_file, 0o600)
 
     return s_file
+
+
+@contextlib.contextmanager
+def transaction_lock(exclusive: bool = True) -> Iterator[None]:
+    """Serialize read-modify-write transactions against apps.json and autostart.lua."""
+    ensure_store_dir()
+    l_path = lock_file()
+    verify_safe_path(l_path, expect_dir=False)
+    fd = os.open(l_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CtlError(f"Expected regular file at {l_path}")
+        if st.st_uid != os.getuid():
+            raise CtlError(f"Unexpected owner UID on {l_path}")
+        if (st.st_mode & 0o777) != 0o600:
+            os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _validate_text_field(label: str, raw_val: Any) -> str:
@@ -546,13 +595,43 @@ def replace_managed_block(lua_text: str, block: str) -> str:
     return "\n".join(new_lines) + "\n"
 
 
-def read_autostart() -> tuple[bool, str, int]:
-    path = autostart_file()
+def read_file_snapshot(path: Path, default_mode: int) -> FileSnapshot:
     verify_safe_path(path, expect_dir=False)
-    if not path.exists():
-        return False, "", 0o644
-    st = os.lstat(path)
-    return True, path.read_text(encoding="utf-8"), (st.st_mode & 0o777) or 0o644
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return FileSnapshot(exists=False, text="", digest="", mode=default_mode)
+    except OSError as exc:
+        raise CtlError(f"Unable to read {path}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CtlError(f"Expected regular file at {path}")
+        if st.st_uid != os.getuid():
+            raise CtlError(f"Unexpected owner UID on {path}")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        return FileSnapshot(
+            exists=True,
+            text=text,
+            digest=sha256_text(text),
+            mode=(st.st_mode & 0o777) or default_mode,
+        )
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def snapshots_match(a: FileSnapshot, b: FileSnapshot) -> bool:
+    return a.exists == b.exists and a.digest == b.digest and a.text == b.text
+
+
+def read_autostart() -> FileSnapshot:
+    return read_file_snapshot(autostart_file(), 0o644)
 
 
 def write_autostart(content: str, mode: int = 0o644) -> None:
@@ -629,8 +708,8 @@ def validate_hyprland_reload() -> str | None:
 
 def build_status() -> dict[str, Any]:
     apps = read_apps()
-    _, lua_text, _ = read_autostart()
-    manual_apps = parse_autostart_manual_apps(lua_text) if lua_text else []
+    lua_snap = read_autostart()
+    manual_apps = parse_autostart_manual_apps(lua_snap.text) if lua_snap.text else []
     monitors = run_hyprctl_json(["monitors", "-j"])
     workspaces = run_hyprctl_json(["workspaces", "-j"])
     return {
@@ -655,45 +734,93 @@ def read_stdin_json() -> dict[str, Any]:
     return data
 
 
+def _restore_autostart_if_matches(orig_lua: FileSnapshot, written_lua_digest: str) -> str | None:
+    path = autostart_file()
+    curr = read_file_snapshot(path, orig_lua.mode)
+    if not curr.exists or curr.digest != written_lua_digest:
+        return (
+            "Rollback skipped for autostart.lua because the file was modified on disk "
+            "during validation; please inspect ~/.config/hypr/autostart.lua."
+        )
+    if orig_lua.exists:
+        write_autostart(orig_lua.text, orig_lua.mode)
+    else:
+        verify_safe_path(path, expect_dir=False)
+        path.unlink()
+    return None
+
+
+def _restore_apps_if_matches(s_file: Path, orig_apps: FileSnapshot, written_apps_digest: str) -> str | None:
+    curr = read_file_snapshot(s_file, 0o600)
+    if not curr.exists or curr.digest != written_apps_digest:
+        return "Rollback skipped for apps.json because it was modified on disk during validation."
+    atomic_write_text(s_file, orig_apps.text, 0o600)
+    return None
+
+
 def apply_and_validate(
     new_apps: list[dict[str, Any]] | None,
     new_lua_text: str,
-    orig_lua_exists: bool,
-    orig_lua_text: str,
-    orig_lua_mode: int,
+    orig_lua: FileSnapshot,
+    orig_apps: FileSnapshot | None = None,
 ) -> None:
     s_file = ensure_store()
-    orig_apps_text = s_file.read_text(encoding="utf-8")
+    apps_snapshot = orig_apps if orig_apps is not None else read_file_snapshot(s_file, 0o600)
+
+    # Detect concurrent external edits made after the transaction read.
+    curr_lua = read_autostart()
+    if not snapshots_match(curr_lua, orig_lua):
+        raise CtlError("Conflict: autostart.lua changed on disk before saving. Please refresh and try again.")
+    if orig_apps is not None:
+        curr_apps = read_file_snapshot(s_file, 0o600)
+        if not snapshots_match(curr_apps, orig_apps):
+            raise CtlError("Conflict: apps.json changed on disk before saving. Please refresh and try again.")
+
+    lua_written = False
+    apps_written = False
+    written_lua_digest = ""
+    written_apps_digest = ""
 
     try:
+        if not orig_lua.exists or new_lua_text != orig_lua.text:
+            write_autostart(new_lua_text, orig_lua.mode)
+            lua_written = True
+            written_lua_digest = sha256_text(new_lua_text)
+
         if new_apps is not None:
-            write_apps(new_apps)
-        write_autostart(new_lua_text, orig_lua_mode)
+            apps_payload = json.dumps({"version": 1, "apps": new_apps}, indent=2) + "\n"
+            atomic_write_text(s_file, apps_payload, 0o600)
+            apps_written = True
+            written_apps_digest = sha256_text(apps_payload)
 
         err = validate_hyprland_reload()
         if err is not None:
             raise CtlError(err)
-    except Exception:
-        # Roll back autostart.lua and apps.json to exact previous state.
-        try:
-            if orig_lua_exists:
-                write_autostart(orig_lua_text, orig_lua_mode)
-            else:
-                a_path = autostart_file()
-                if a_path.exists() and not a_path.is_symlink():
-                    a_path.unlink()
-        except Exception:
-            pass
-        try:
-            if new_apps is not None:
-                atomic_write_text(s_file, orig_apps_text, 0o600)
-        except Exception:
-            pass
+    except Exception as exc:
+        rollback_errors: list[str] = []
+        if lua_written:
+            try:
+                issue = _restore_autostart_if_matches(orig_lua, written_lua_digest)
+                if issue:
+                    rollback_errors.append(issue)
+            except Exception as rb_exc:
+                rollback_errors.append(f"Failed to roll back autostart.lua: {rb_exc}")
+        if apps_written:
+            try:
+                issue = _restore_apps_if_matches(s_file, apps_snapshot, written_apps_digest)
+                if issue:
+                    rollback_errors.append(issue)
+            except Exception as rb_exc:
+                rollback_errors.append(f"Failed to roll back apps.json: {rb_exc}")
+
+        if rollback_errors:
+            raise CtlError(f"{exc} ({' '.join(rollback_errors)})") from exc
         raise
 
 
 def cmd_status() -> dict[str, Any]:
-    return build_status()
+    with transaction_lock(exclusive=False):
+        return build_status()
 
 
 def cmd_save(payload: dict[str, Any]) -> dict[str, Any]:
@@ -706,18 +833,17 @@ def cmd_save(payload: dict[str, Any]) -> dict[str, Any]:
     existing_ids: set[str] = set()
     validated_apps = [normalize_entry(item, existing_ids) for item in raw_apps]
 
-    orig_lua_exists, orig_lua_text, orig_lua_mode = read_autostart()
-    block = render_managed_block(validated_apps)
-    new_lua_text = replace_managed_block(orig_lua_text, block)
+    with transaction_lock(exclusive=True):
+        orig_lua = read_autostart()
+        block = render_managed_block(validated_apps)
+        new_lua_text = replace_managed_block(orig_lua.text, block)
 
-    apply_and_validate(
-        new_apps=validated_apps,
-        new_lua_text=new_lua_text,
-        orig_lua_exists=orig_lua_exists,
-        orig_lua_text=orig_lua_text,
-        orig_lua_mode=orig_lua_mode,
-    )
-    return build_status()
+        apply_and_validate(
+            new_apps=validated_apps,
+            new_lua_text=new_lua_text,
+            orig_lua=orig_lua,
+        )
+        return build_status()
 
 
 def _remove_verified_manual_line(lua_text: str, line_number: Any, raw_line: Any) -> tuple[str, dict[str, Any]]:
@@ -745,65 +871,66 @@ def _remove_verified_manual_line(lua_text: str, line_number: Any, raw_line: Any)
 
 
 def cmd_adopt(payload: dict[str, Any]) -> dict[str, Any]:
-    orig_lua_exists, orig_lua_text, orig_lua_mode = read_autostart()
-    if not orig_lua_exists:
-        raise CtlError("autostart.lua does not exist.")
+    with transaction_lock(exclusive=True):
+        orig_lua = read_autostart()
+        if not orig_lua.exists:
+            raise CtlError("autostart.lua does not exist.")
 
-    apps = read_apps()
-    if len(apps) >= MAX_APPS:
-        raise CtlError(f"Too many startup apps (maximum {MAX_APPS}).")
-    lua_without_manual, parsed = _remove_verified_manual_line(
-        orig_lua_text, payload.get("lineNumber"), payload.get("rawLine")
-    )
+        s_file = ensure_store()
+        orig_apps = read_file_snapshot(s_file, 0o600)
+        apps = read_apps()
+        if len(apps) >= MAX_APPS:
+            raise CtlError(f"Too many startup apps (maximum {MAX_APPS}).")
+        lua_without_manual, parsed = _remove_verified_manual_line(
+            orig_lua.text, payload.get("lineNumber"), payload.get("rawLine")
+        )
 
-    existing_ids = {str(a["id"]) for a in apps}
-    adopted_entry = normalize_entry(
-        {
-            "kind": "custom",
-            "desktopId": "",
-            "name": parsed["name"],
-            "icon": "",
-            "command": parsed["command"],
-            "runInTerminal": False,
-            "workspace": parsed["workspace"],
-            "monitor": parsed["monitor"],
-            "silent": parsed["silent"],
-            "floating": parsed["floating"],
-            "enabled": True,
-        },
-        existing_ids,
-    )
-    new_apps = apps + [adopted_entry]
-    block = render_managed_block(new_apps)
-    new_lua_text = replace_managed_block(lua_without_manual, block)
+        existing_ids = {str(a["id"]) for a in apps}
+        adopted_entry = normalize_entry(
+            {
+                "kind": "custom",
+                "desktopId": "",
+                "name": parsed["name"],
+                "icon": "",
+                "command": parsed["command"],
+                "runInTerminal": False,
+                "workspace": parsed["workspace"],
+                "monitor": parsed["monitor"],
+                "silent": parsed["silent"],
+                "floating": parsed["floating"],
+                "enabled": True,
+            },
+            existing_ids,
+        )
+        new_apps = apps + [adopted_entry]
+        block = render_managed_block(new_apps)
+        new_lua_text = replace_managed_block(lua_without_manual, block)
 
-    apply_and_validate(
-        new_apps=new_apps,
-        new_lua_text=new_lua_text,
-        orig_lua_exists=orig_lua_exists,
-        orig_lua_text=orig_lua_text,
-        orig_lua_mode=orig_lua_mode,
-    )
-    return build_status()
+        apply_and_validate(
+            new_apps=new_apps,
+            new_lua_text=new_lua_text,
+            orig_lua=orig_lua,
+            orig_apps=orig_apps,
+        )
+        return build_status()
 
 
 def cmd_remove_manual(payload: dict[str, Any]) -> dict[str, Any]:
-    orig_lua_exists, orig_lua_text, orig_lua_mode = read_autostart()
-    if not orig_lua_exists:
-        raise CtlError("autostart.lua does not exist.")
+    with transaction_lock(exclusive=True):
+        orig_lua = read_autostart()
+        if not orig_lua.exists:
+            raise CtlError("autostart.lua does not exist.")
 
-    new_lua_text, _ = _remove_verified_manual_line(
-        orig_lua_text, payload.get("lineNumber"), payload.get("rawLine")
-    )
+        new_lua_text, _ = _remove_verified_manual_line(
+            orig_lua.text, payload.get("lineNumber"), payload.get("rawLine")
+        )
 
-    apply_and_validate(
-        new_apps=None,
-        new_lua_text=new_lua_text,
-        orig_lua_exists=orig_lua_exists,
-        orig_lua_text=orig_lua_text,
-        orig_lua_mode=orig_lua_mode,
-    )
-    return build_status()
+        apply_and_validate(
+            new_apps=None,
+            new_lua_text=new_lua_text,
+            orig_lua=orig_lua,
+        )
+        return build_status()
 
 
 def cmd_launch(payload: dict[str, Any]) -> dict[str, Any]:
