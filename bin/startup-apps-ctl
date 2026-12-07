@@ -710,6 +710,41 @@ def _preserve_conflict_file(src_path: Path, target_label: str) -> Path:
     return dest
 
 
+def _swap_back_verified(
+    dir_fd: int,
+    parent: Path,
+    swap_name: str,
+    path: Path,
+    expected_temp: FileSnapshot,
+    mode: int,
+) -> tuple[bool, Path | None]:
+    """Swap `swap_name` back to `path` only if `path` still matches `expected_temp`.
+
+    Verifies the displaced file after the exchange so a newer concurrent edit is
+    never unlinked; preserves it in `store_dir()` if displaced.
+    """
+    swap_path = parent / swap_name
+    try:
+        curr_at_path = read_file_snapshot(path, mode)
+    except CtlError:
+        return False, _preserve_conflict_file(swap_path, path.name)
+
+    if not snapshots_match(curr_at_path, expected_temp):
+        return False, _preserve_conflict_file(swap_path, path.name)
+
+    _renameat2_call(dir_fd, swap_name, path.name, _RENAME_EXCHANGE)
+    try:
+        displaced = read_file_snapshot(swap_path, mode)
+    except CtlError:
+        return False, _preserve_conflict_file(swap_path, path.name)
+
+    if snapshots_match(displaced, expected_temp):
+        swap_path.unlink()
+        return True, None
+
+    return False, _preserve_conflict_file(swap_path, path.name)
+
+
 def _write_checked(path: Path, content: str, mode: int, expected: FileSnapshot, label: str) -> FileSnapshot:
     parent = path.parent
     if not parent.exists():
@@ -718,11 +753,24 @@ def _write_checked(path: Path, content: str, mode: int, expected: FileSnapshot, 
     verify_safe_path(path, expect_dir=False)
 
     if _RENAMEAT2 is None:
-        curr = read_file_snapshot(path, mode)
-        if not snapshots_match(curr, expected):
-            raise CtlError(f"Conflict: {label} changed on disk before saving. Please refresh and try again.")
-        atomic_write_text(path, content, mode)
-        return read_file_snapshot(path, mode)
+        if not expected.exists:
+            curr = read_file_snapshot(path, mode)
+            if curr.exists:
+                raise CtlError(f"Conflict: {label} was created on disk before saving. Please refresh and try again.")
+            tmp_name, dev_ino = _write_temp_in_dir(parent, f".{path.name}.tmp.", content, mode)
+            try:
+                os.link(parent / tmp_name, path)
+            except FileExistsError as exc:
+                raise CtlError(
+                    f"Conflict: {label} was created on disk before saving. Please refresh and try again."
+                ) from exc
+            finally:
+                try:
+                    (parent / tmp_name).unlink()
+                except OSError:
+                    pass
+            return FileSnapshot(True, content, sha256_text(content), mode, dev_ino)
+        raise CtlError(f"Safe atomic update (renameat2) is unavailable for {label}; leaving existing file untouched.")
 
     dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -749,26 +797,22 @@ def _write_checked(path: Path, content: str, mode: int, expected: FileSnapshot, 
             raise CtlError(f"Conflict: {label} changed on disk before saving. Please refresh and try again.")
 
         tmp_name, dev_ino = _write_temp_in_dir(parent, f".{path.name}.tmp.", content, mode)
+        expected_temp = FileSnapshot(True, content, sha256_text(content), mode, dev_ino)
         swapped = False
         try:
             _renameat2_call(dir_fd, tmp_name, path.name, _RENAME_EXCHANGE)
             swapped = True
             old_snap = read_file_snapshot(parent / tmp_name, mode)
             if not snapshots_match(old_snap, expected):
-                # Restore concurrent replacement atomically if our temp inode is still at path.
-                curr_at_path = read_file_snapshot(path, mode)
-                if curr_at_path.exists and curr_at_path.dev_ino == dev_ino:
-                    _renameat2_call(dir_fd, tmp_name, path.name, _RENAME_EXCHANGE)
-                    swapped = False
-                    (parent / tmp_name).unlink()
-                    raise CtlError(f"Conflict: {label} changed on disk before saving. Please refresh and try again.")
-                preserved = _preserve_conflict_file(parent / tmp_name, path.name)
+                restored, preserved = _swap_back_verified(dir_fd, parent, tmp_name, path, expected_temp, mode)
                 swapped = False
+                if restored:
+                    raise CtlError(f"Conflict: {label} changed on disk before saving. Please refresh and try again.")
                 raise CtlError(
-                    f"Conflict: {label} changed concurrently; earlier concurrent edit saved at {preserved}."
+                    f"Conflict: {label} changed concurrently; displaced concurrent edit saved at {preserved}."
                 )
             (parent / tmp_name).unlink()
-            return FileSnapshot(True, content, sha256_text(content), mode, dev_ino)
+            return expected_temp
         except Exception:
             if not swapped:
                 try:
@@ -920,16 +964,12 @@ def _rollback_path_if_matches(
     verify_safe_path(parent, expect_dir=True)
 
     if _RENAMEAT2 is None:
-        curr = read_file_snapshot(path, orig.mode)
-        if not snapshots_match(curr, written):
-            preserved = _preserve_pre_tx_snapshot(orig, path.name)
-            suffix = f" Pre-transaction content preserved at {preserved}." if preserved else ""
-            return f"Rollback skipped for {label} because it changed on disk during validation.{suffix}"
-        if orig.exists:
-            atomic_write_text(path, orig.text, orig.mode)
-        else:
-            path.unlink()
-        return None
+        preserved = _preserve_pre_tx_snapshot(orig, path.name)
+        suffix = f" Pre-transaction content preserved at {preserved}." if preserved else ""
+        return (
+            f"Rollback skipped for {label} because safe atomic rollback (renameat2) is unavailable; "
+            f"live file left untouched.{suffix}"
+        )
 
     dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -946,6 +986,13 @@ def _rollback_path_if_matches(
                 _renameat2_call(dir_fd, path.name, staged_name, _RENAME_NOREPLACE)
             except FileNotFoundError:
                 return f"Rollback skipped for {label} because the file was already removed during validation."
+            except OSError as exc:
+                if exc.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL):
+                    return (
+                        f"Rollback skipped for {label} because atomic renameat2 is unsupported on this "
+                        "filesystem; live file left untouched."
+                    )
+                raise
 
             staged_path = parent / staged_name
             try:
@@ -987,8 +1034,22 @@ def _rollback_path_if_matches(
             )
 
         restore_name, restore_dev_ino = _write_temp_in_dir(parent, f".{path.name}.rb.", orig.text, orig.mode)
+        expected_restore = FileSnapshot(True, orig.text, sha256_text(orig.text), orig.mode, restore_dev_ino)
         try:
             _renameat2_call(dir_fd, restore_name, path.name, _RENAME_EXCHANGE)
+        except OSError as exc:
+            try:
+                (parent / restore_name).unlink()
+            except OSError:
+                pass
+            if exc.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                preserved = _preserve_pre_tx_snapshot(orig, path.name)
+                suffix = f" Pre-transaction content preserved at {preserved}." if preserved else ""
+                return (
+                    f"Rollback skipped for {label} because atomic exchange (renameat2) is unsupported "
+                    f"on this filesystem; live file left untouched.{suffix}"
+                )
+            raise
         except Exception:
             try:
                 (parent / restore_name).unlink()
@@ -1002,20 +1063,19 @@ def _rollback_path_if_matches(
             swapped_path.unlink()
             return None
 
-        # An editor replaced path right before RENAME_EXCHANGE; preserve pre-tx content and swap editor's file back.
+        # An editor replaced path right before RENAME_EXCHANGE; preserve pre-tx content and swap back safely.
         preserved = _preserve_pre_tx_snapshot(orig, path.name)
         suffix = f" Pre-transaction content preserved at {preserved}." if preserved else ""
-        curr_after = read_file_snapshot(path, orig.mode)
-        if curr_after.exists and curr_after.dev_ino == restore_dev_ino:
-            _renameat2_call(dir_fd, restore_name, path.name, _RENAME_EXCHANGE)
-            swapped_path.unlink()
+        restored, preserved_edit = _swap_back_verified(
+            dir_fd, parent, restore_name, path, expected_restore, orig.mode
+        )
+        if restored:
             return (
                 f"Rollback skipped for {label} because a concurrent edit occurred during validation; "
                 f"external edit was preserved.{suffix}"
             )
-        preserved_edit = _preserve_conflict_file(swapped_path, path.name)
         return (
-            f"Rollback conflict for {label}: concurrent edit saved at {preserved_edit}.{suffix}"
+            f"Rollback conflict for {label}: displaced edit saved at {preserved_edit}.{suffix}"
         )
     finally:
         os.close(dir_fd)

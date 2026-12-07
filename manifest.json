@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.theju-bot.startup-apps",
   "name": "Startup Apps",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "author": "Thesigan Yogarasa",
   "license": "MIT",
   "description": "Manage Hyprland startup applications from the Omarchy bar: pick installed apps or custom commands, choose target workspace, monitor, silent, or floating placement, and view or manage existing autostart.lua entries.",
