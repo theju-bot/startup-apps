@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -18,6 +20,23 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
+
+_RENAME_NOREPLACE = 1
+_RENAME_EXCHANGE = 2
+
+
+def _load_renameat2() -> Any:
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.renameat2
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        return fn
+    except Exception:
+        return None
+
+
+_RENAMEAT2 = _load_renameat2()
 
 MARKER_START = "-- >>> startup-apps >>>"
 MARKER_END = "-- <<< startup-apps <<<"
@@ -58,6 +77,14 @@ def lock_file() -> Path:
     return store_dir() / ".tx.lock"
 
 
+def rollback_journal_file() -> Path:
+    return store_dir() / ".tx-rollback.json"
+
+
+def pre_rollback_backup_file(name: str) -> Path:
+    return store_dir() / f"{name}.pre-rollback.bak"
+
+
 def autostart_file() -> Path:
     return home_dir() / ".config" / "hypr" / "autostart.lua"
 
@@ -68,6 +95,7 @@ class FileSnapshot:
     text: str
     digest: str
     mode: int
+    dev_ino: tuple[int, int] | None = None
 
 
 def sha256_text(text: str) -> str:
@@ -617,6 +645,7 @@ def read_file_snapshot(path: Path, default_mode: int) -> FileSnapshot:
             text=text,
             digest=sha256_text(text),
             mode=(st.st_mode & 0o777) or default_mode,
+            dev_ino=(st.st_dev, st.st_ino),
         )
     except Exception:
         try:
@@ -627,20 +656,128 @@ def read_file_snapshot(path: Path, default_mode: int) -> FileSnapshot:
 
 
 def snapshots_match(a: FileSnapshot, b: FileSnapshot) -> bool:
-    return a.exists == b.exists and a.digest == b.digest and a.text == b.text
+    if a.exists != b.exists:
+        return False
+    if not a.exists:
+        return True
+    if a.digest != b.digest or a.text != b.text:
+        return False
+    if a.dev_ino is not None and b.dev_ino is not None and a.dev_ino != b.dev_ino:
+        return False
+    return True
 
 
 def read_autostart() -> FileSnapshot:
     return read_file_snapshot(autostart_file(), 0o644)
 
 
-def write_autostart(content: str, mode: int = 0o644) -> None:
-    path = autostart_file()
+def _renameat2_call(dir_fd: int, src_name: str, dst_name: str, flags: int) -> None:
+    if _RENAMEAT2 is None:
+        raise OSError(errno.ENOSYS, "renameat2 unavailable")
+    rc = _RENAMEAT2(dir_fd, os.fsencode(src_name), dir_fd, os.fsencode(dst_name), flags)
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+def _write_temp_in_dir(parent: Path, prefix: str, content: str, mode: int) -> tuple[str, tuple[int, int]]:
+    fd, tmp_path = tempfile.mkstemp(prefix=prefix, dir=str(parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+            st = os.fstat(handle.fileno())
+        return os.path.basename(tmp_path), (st.st_dev, st.st_ino)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _preserve_conflict_file(src_path: Path, target_label: str) -> Path:
+    ensure_store_dir()
+    dest = store_dir() / f"{target_label}.conflict-{uuid.uuid4().hex[:8]}"
+    content = Path(src_path).read_text(encoding="utf-8")
+    atomic_write_text(dest, content, 0o600)
+    try:
+        src_path.unlink()
+    except OSError:
+        pass
+    return dest
+
+
+def _write_checked(path: Path, content: str, mode: int, expected: FileSnapshot, label: str) -> FileSnapshot:
     parent = path.parent
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
     verify_safe_path(parent, expect_dir=True)
-    atomic_write_text(path, content, mode)
+    verify_safe_path(path, expect_dir=False)
+
+    if _RENAMEAT2 is None:
+        curr = read_file_snapshot(path, mode)
+        if not snapshots_match(curr, expected):
+            raise CtlError(f"Conflict: {label} changed on disk before saving. Please refresh and try again.")
+        atomic_write_text(path, content, mode)
+        return read_file_snapshot(path, mode)
+
+    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not expected.exists:
+            tmp_name, dev_ino = _write_temp_in_dir(parent, f".{path.name}.tmp.", content, mode)
+            try:
+                _renameat2_call(dir_fd, tmp_name, path.name, _RENAME_NOREPLACE)
+            except FileExistsError as exc:
+                try:
+                    (parent / tmp_name).unlink()
+                except OSError:
+                    pass
+                raise CtlError(f"Conflict: {label} was created on disk before saving. Please refresh and try again.") from exc
+            except Exception:
+                try:
+                    (parent / tmp_name).unlink()
+                except OSError:
+                    pass
+                raise
+            return FileSnapshot(True, content, sha256_text(content), mode, dev_ino)
+
+        curr = read_file_snapshot(path, mode)
+        if not snapshots_match(curr, expected):
+            raise CtlError(f"Conflict: {label} changed on disk before saving. Please refresh and try again.")
+
+        tmp_name, dev_ino = _write_temp_in_dir(parent, f".{path.name}.tmp.", content, mode)
+        swapped = False
+        try:
+            _renameat2_call(dir_fd, tmp_name, path.name, _RENAME_EXCHANGE)
+            swapped = True
+            old_snap = read_file_snapshot(parent / tmp_name, mode)
+            if not snapshots_match(old_snap, expected):
+                # Restore concurrent replacement atomically if our temp inode is still at path.
+                curr_at_path = read_file_snapshot(path, mode)
+                if curr_at_path.exists and curr_at_path.dev_ino == dev_ino:
+                    _renameat2_call(dir_fd, tmp_name, path.name, _RENAME_EXCHANGE)
+                    swapped = False
+                    (parent / tmp_name).unlink()
+                    raise CtlError(f"Conflict: {label} changed on disk before saving. Please refresh and try again.")
+                preserved = _preserve_conflict_file(parent / tmp_name, path.name)
+                swapped = False
+                raise CtlError(
+                    f"Conflict: {label} changed concurrently; earlier concurrent edit saved at {preserved}."
+                )
+            (parent / tmp_name).unlink()
+            return FileSnapshot(True, content, sha256_text(content), mode, dev_ino)
+        except Exception:
+            if not swapped:
+                try:
+                    (parent / tmp_name).unlink()
+                except OSError:
+                    pass
+            raise
+    finally:
+        os.close(dir_fd)
 
 
 def run_hyprctl_json(args: list[str]) -> list[Any]:
@@ -734,28 +871,154 @@ def read_stdin_json() -> dict[str, Any]:
     return data
 
 
-def _restore_autostart_if_matches(orig_lua: FileSnapshot, written_lua_digest: str) -> str | None:
-    path = autostart_file()
-    curr = read_file_snapshot(path, orig_lua.mode)
-    if not curr.exists or curr.digest != written_lua_digest:
+def _save_pre_transaction_backup(orig_lua: FileSnapshot, orig_apps: FileSnapshot) -> None:
+    ensure_store_dir()
+    payload = json.dumps(
+        {
+            "autostart": {
+                "exists": orig_lua.exists,
+                "text": orig_lua.text,
+                "digest": orig_lua.digest,
+                "mode": orig_lua.mode,
+            },
+            "apps": {
+                "exists": orig_apps.exists,
+                "text": orig_apps.text,
+                "digest": orig_apps.digest,
+                "mode": orig_apps.mode,
+            },
+        },
+        indent=2,
+    ) + "\n"
+    atomic_write_text(rollback_journal_file(), payload, 0o600)
+
+
+def _clear_pre_transaction_backup() -> None:
+    rb = rollback_journal_file()
+    if rb.exists() and not rb.is_symlink():
+        try:
+            rb.unlink()
+        except OSError:
+            pass
+
+
+def _preserve_pre_tx_snapshot(orig: FileSnapshot, name: str) -> Path | None:
+    if not orig.exists:
+        return None
+    dest = pre_rollback_backup_file(name)
+    atomic_write_text(dest, orig.text, 0o600)
+    return dest
+
+
+def _rollback_path_if_matches(
+    path: Path,
+    orig: FileSnapshot,
+    written: FileSnapshot,
+    label: str,
+) -> str | None:
+    parent = path.parent
+    verify_safe_path(parent, expect_dir=True)
+
+    if _RENAMEAT2 is None:
+        curr = read_file_snapshot(path, orig.mode)
+        if not snapshots_match(curr, written):
+            preserved = _preserve_pre_tx_snapshot(orig, path.name)
+            suffix = f" Pre-transaction content preserved at {preserved}." if preserved else ""
+            return f"Rollback skipped for {label} because it changed on disk during validation.{suffix}"
+        if orig.exists:
+            atomic_write_text(path, orig.text, orig.mode)
+        else:
+            path.unlink()
+        return None
+
+    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not orig.exists:
+            curr = read_file_snapshot(path, orig.mode)
+            if not snapshots_match(curr, written):
+                return (
+                    f"Rollback skipped for {label} because the newly created file was modified or "
+                    "removed on disk during validation; external changes were preserved."
+                )
+
+            staged_name = f".{path.name}.rb.{uuid.uuid4().hex}"
+            try:
+                _renameat2_call(dir_fd, path.name, staged_name, _RENAME_NOREPLACE)
+            except FileNotFoundError:
+                return f"Rollback skipped for {label} because the file was already removed during validation."
+
+            staged_path = parent / staged_name
+            try:
+                staged_snap = read_file_snapshot(staged_path, orig.mode)
+            except CtlError:
+                # Staged path is not a regular file owned by us (e.g., became a symlink); restore it.
+                try:
+                    _renameat2_call(dir_fd, staged_name, path.name, _RENAME_NOREPLACE)
+                    return f"Rollback skipped for {label} because the file changed type during validation."
+                except Exception as put_exc:
+                    return f"Rollback conflict for {label}: staged entry remains at {staged_path} ({put_exc})."
+
+            if snapshots_match(staged_snap, written):
+                staged_path.unlink()
+                return None
+
+            # Concurrent editor replaced path right before our move; put editor's file back safely.
+            try:
+                _renameat2_call(dir_fd, staged_name, path.name, _RENAME_NOREPLACE)
+                return (
+                    f"Rollback skipped for {label} because a concurrent edit replaced the file during "
+                    "validation; external edit was preserved."
+                )
+            except FileExistsError:
+                preserved_edit = _preserve_conflict_file(staged_path, path.name)
+                return (
+                    f"Rollback conflict for {label}: a replacement appeared during validation; "
+                    f"concurrent edit preserved at {preserved_edit}."
+                )
+
+        # orig.exists is True: restore orig atomically via RENAME_EXCHANGE only if written is still at path.
+        curr = read_file_snapshot(path, orig.mode)
+        if not snapshots_match(curr, written):
+            preserved = _preserve_pre_tx_snapshot(orig, path.name)
+            suffix = f" Pre-transaction content preserved at {preserved}." if preserved else ""
+            return (
+                f"Rollback skipped for {label} because the file was modified on disk during validation; "
+                f"external edit was preserved.{suffix}"
+            )
+
+        restore_name, restore_dev_ino = _write_temp_in_dir(parent, f".{path.name}.rb.", orig.text, orig.mode)
+        try:
+            _renameat2_call(dir_fd, restore_name, path.name, _RENAME_EXCHANGE)
+        except Exception:
+            try:
+                (parent / restore_name).unlink()
+            except OSError:
+                pass
+            raise
+
+        swapped_path = parent / restore_name
+        swapped_snap = read_file_snapshot(swapped_path, orig.mode)
+        if snapshots_match(swapped_snap, written):
+            swapped_path.unlink()
+            return None
+
+        # An editor replaced path right before RENAME_EXCHANGE; preserve pre-tx content and swap editor's file back.
+        preserved = _preserve_pre_tx_snapshot(orig, path.name)
+        suffix = f" Pre-transaction content preserved at {preserved}." if preserved else ""
+        curr_after = read_file_snapshot(path, orig.mode)
+        if curr_after.exists and curr_after.dev_ino == restore_dev_ino:
+            _renameat2_call(dir_fd, restore_name, path.name, _RENAME_EXCHANGE)
+            swapped_path.unlink()
+            return (
+                f"Rollback skipped for {label} because a concurrent edit occurred during validation; "
+                f"external edit was preserved.{suffix}"
+            )
+        preserved_edit = _preserve_conflict_file(swapped_path, path.name)
         return (
-            "Rollback skipped for autostart.lua because the file was modified on disk "
-            "during validation; please inspect ~/.config/hypr/autostart.lua."
+            f"Rollback conflict for {label}: concurrent edit saved at {preserved_edit}.{suffix}"
         )
-    if orig_lua.exists:
-        write_autostart(orig_lua.text, orig_lua.mode)
-    else:
-        verify_safe_path(path, expect_dir=False)
-        path.unlink()
-    return None
-
-
-def _restore_apps_if_matches(s_file: Path, orig_apps: FileSnapshot, written_apps_digest: str) -> str | None:
-    curr = read_file_snapshot(s_file, 0o600)
-    if not curr.exists or curr.digest != written_apps_digest:
-        return "Rollback skipped for apps.json because it was modified on disk during validation."
-    atomic_write_text(s_file, orig_apps.text, 0o600)
-    return None
+    finally:
+        os.close(dir_fd)
 
 
 def apply_and_validate(
@@ -776,43 +1039,59 @@ def apply_and_validate(
         if not snapshots_match(curr_apps, orig_apps):
             raise CtlError("Conflict: apps.json changed on disk before saving. Please refresh and try again.")
 
-    lua_written = False
-    apps_written = False
-    written_lua_digest = ""
-    written_apps_digest = ""
+    _save_pre_transaction_backup(orig_lua, apps_snapshot)
+
+    written_lua: FileSnapshot | None = None
+    written_apps: FileSnapshot | None = None
 
     try:
         if not orig_lua.exists or new_lua_text != orig_lua.text:
-            write_autostart(new_lua_text, orig_lua.mode)
-            lua_written = True
-            written_lua_digest = sha256_text(new_lua_text)
+            written_lua = _write_checked(
+                autostart_file(),
+                new_lua_text,
+                orig_lua.mode,
+                orig_lua,
+                "autostart.lua",
+            )
 
         if new_apps is not None:
             apps_payload = json.dumps({"version": 1, "apps": new_apps}, indent=2) + "\n"
-            atomic_write_text(s_file, apps_payload, 0o600)
-            apps_written = True
-            written_apps_digest = sha256_text(apps_payload)
+            written_apps = _write_checked(
+                s_file,
+                apps_payload,
+                0o600,
+                apps_snapshot,
+                "apps.json",
+            )
 
         err = validate_hyprland_reload()
         if err is not None:
             raise CtlError(err)
+
+        _clear_pre_transaction_backup()
     except Exception as exc:
         rollback_errors: list[str] = []
-        if lua_written:
+        if written_lua is not None:
             try:
-                issue = _restore_autostart_if_matches(orig_lua, written_lua_digest)
+                issue = _rollback_path_if_matches(autostart_file(), orig_lua, written_lua, "autostart.lua")
                 if issue:
                     rollback_errors.append(issue)
             except Exception as rb_exc:
-                rollback_errors.append(f"Failed to roll back autostart.lua: {rb_exc}")
-        if apps_written:
+                preserved = _preserve_pre_tx_snapshot(orig_lua, "autostart.lua")
+                suffix = f" Pre-transaction content preserved at {preserved}." if preserved else ""
+                rollback_errors.append(f"Failed to roll back autostart.lua: {rb_exc}.{suffix}")
+        if written_apps is not None:
             try:
-                issue = _restore_apps_if_matches(s_file, apps_snapshot, written_apps_digest)
+                issue = _rollback_path_if_matches(s_file, apps_snapshot, written_apps, "apps.json")
                 if issue:
                     rollback_errors.append(issue)
             except Exception as rb_exc:
-                rollback_errors.append(f"Failed to roll back apps.json: {rb_exc}")
+                preserved = _preserve_pre_tx_snapshot(apps_snapshot, "apps.json")
+                suffix = f" Pre-transaction content preserved at {preserved}." if preserved else ""
+                rollback_errors.append(f"Failed to roll back apps.json: {rb_exc}.{suffix}")
 
+        if not rollback_errors:
+            _clear_pre_transaction_backup()
         if rollback_errors:
             raise CtlError(f"{exc} ({' '.join(rollback_errors)})") from exc
         raise
